@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { runWorkflow } from "@/lib/agents/legal-workflow";
+import { runWorkflow, type TraceEvent } from "@/lib/agents/legal-workflow";
 
 const normalizeSources = (sources?: unknown): string | undefined => {
   if (!sources) return undefined;
@@ -109,35 +109,48 @@ export async function POST(request: NextRequest) {
       return Boolean(value);
     })();
 
-    // Call the new workflow
-    const workflowResult = await runWorkflow(
-      { input_as_text: promptText },
-      wantsStream ? { stream: true } : undefined
-    );
-
-    if ("textStream" in workflowResult) {
+    // Handle streaming with trace events
+    if (wantsStream) {
       const encoder = new TextEncoder();
 
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
           controller.enqueue(encoder.encode(":ok\n\n"));
           try {
-            // Stream text chunks as they arrive
-            for await (const chunk of workflowResult.textStream) {
-              controller.enqueue(
-                encoder.encode(
-                  `event: piece\ndata: ${JSON.stringify({ type: "piece", content: chunk })}\n\n`
-                )
-              );
-            }
+            // Call workflow with streaming and trace callbacks
+            const workflowResult = await runWorkflow({
+              input_as_text: promptText,
+              enableStreaming: true,
+              reasoningEffort: (() => {
+                const v = (body as Record<string, unknown>).reasoningEffort;
+                return v === "low" || v === "medium" || v === "high" ? v : undefined;
+              })(),
+              onStreamUpdate: (chunk: string) => {
+                // Stream text chunks
+                controller.enqueue(
+                  encoder.encode(
+                    `event: piece\ndata: ${JSON.stringify({ type: "piece", content: chunk })}\n\n`
+                  )
+                );
+              },
+              onTraceEvent: (event: TraceEvent) => {
+                // Stream trace events
+                controller.enqueue(
+                  encoder.encode(
+                    `event: trace\ndata: ${JSON.stringify({ type: "trace", traceEvent: event })}\n\n`
+                  )
+                );
+              }
+            });
 
-            // Wait for stream to complete and get final result
-            await workflowResult.completed;
-            const finalResult = await workflowResult.getFinalOutput();
-            
+            // Send completion event
             controller.enqueue(
               encoder.encode(
-                `event: done\ndata: ${JSON.stringify({ type: "done", piece: finalResult.output_text, rawOutput: finalResult.raw_output })}\n\n`
+                `event: done\ndata: ${JSON.stringify({ 
+                  type: "done", 
+                  piece: workflowResult.output_text, 
+                  rawOutput: workflowResult.output_text 
+                })}\n\n`
               )
             );
             controller.close();
@@ -145,7 +158,10 @@ export async function POST(request: NextRequest) {
             console.error("Streaming error:", error);
             controller.enqueue(
               encoder.encode(
-                `event: error\ndata: ${JSON.stringify({ type: "error", message: error instanceof Error ? error.message : "Unknown error" })}\n\n`
+                `event: error\ndata: ${JSON.stringify({ 
+                  type: "error", 
+                  message: error instanceof Error ? error.message : "Unknown error" 
+                })}\n\n`
               )
             );
             controller.close();
@@ -163,12 +179,22 @@ export async function POST(request: NextRequest) {
       });
     }
 
+    // Non-streaming mode
+    const workflowResult = await runWorkflow({
+      input_as_text: promptText,
+      enableStreaming: false,
+      reasoningEffort: (() => {
+        const v = (body as Record<string, unknown>).reasoningEffort;
+        return v === "low" || v === "medium" || v === "high" ? v : undefined;
+      })()
+    });
+
     // Return result in format expected by frontend
     return NextResponse.json({
       result: {
         analysis: "",
         piece: workflowResult.output_text,
-        rawOutput: workflowResult.raw_output,
+        rawOutput: workflowResult.output_text,
       },
     });
   } catch (error) {

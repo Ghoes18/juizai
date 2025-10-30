@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ChangeEvent } from "react";
+import { useEffect, useMemo, useState, type ChangeEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -17,6 +17,12 @@ import {
   AlertCircle,
   Loader2,
   Wand2,
+  Shield,
+  Brain,
+  Zap,
+  CheckCircle2,
+  XCircle,
+  Trash2,	
 } from "lucide-react";
 
 type FormData = {
@@ -37,11 +43,29 @@ type AgentResult = {
 };
 
 type StreamChunk = {
-  type: "piece" | "done" | "error";
+  type: "piece" | "done" | "error" | "trace";
   content?: string;
   piece?: string;
   rawOutput?: string;
   message?: string;
+  traceEvent?: TraceEvent;
+};
+
+type TraceEvent = {
+  type: 'workflow_start' | 'guardrails_check' | 'guardrails_passed' | 'guardrails_failed' | 
+        'agent_thinking' | 'tool_call_start' | 'tool_call_end' | 'generation_start' | 
+        'generation_chunk' | 'generation_complete' | 'workflow_complete' | 'error';
+  timestamp: string;
+  data?: {
+    message?: string;
+    toolName?: string;
+    toolInput?: string;
+    toolOutput?: string;
+    chunk?: string;
+    output?: string;
+    error?: string;
+    metadata?: Record<string, unknown>;
+  };
 };
 
 const INITIAL_FORM: FormData = {
@@ -61,6 +85,47 @@ export default function GeneratePage() {
   const [agentResult, setAgentResult] = useState<AgentResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [streamingContent, setStreamingContent] = useState<string>("");
+  const [traceEvents, setTraceEvents] = useState<TraceEvent[]>([]);
+  const [currentStatus, setCurrentStatus] = useState<string>("");
+  const [progress, setProgress] = useState<number>(0);
+  const [currentJobId, setCurrentJobId] = useState<string | null>(null);
+  const [eventSource, setEventSource] = useState<EventSource | null>(null);
+  const [reasoningEffort, setReasoningEffort] = useState<"low" | "medium" | "high">("medium");
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem("juizai_reasoning_effort");
+      if (stored === "low" || stored === "medium" || stored === "high") {
+        setReasoningEffort(stored);
+      }
+    } catch {}
+  }, []);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("juizai_reasoning_effort", reasoningEffort);
+    } catch {}
+  }, [reasoningEffort]);
+
+  const effortMeta = useMemo(() => {
+    // Rough heuristics based on input size; adjust as needed
+    const inputLen = (
+      formData.tipo +
+      formData.area +
+      formData.tribunal +
+      formData.partes +
+      formData.pedido +
+      formData.factos +
+      formData.fontes +
+      formData.contextoAdicional
+    ).length;
+    const baseMs = Math.min(60000, 8000 + Math.ceil(inputLen / 8));
+    const baseCost = Math.max(0.001, Math.ceil(inputLen / 1000) * 0.002);
+    const map: Record<typeof reasoningEffort, { label: string; quality: string; latencyMs: number; cost: number }>= {
+      low:    { label: "Rápido",    quality: "Bom",       latencyMs: Math.round(baseMs * 0.7), cost: +(baseCost * 0.7).toFixed(3) },
+      medium: { label: "Equilíbrio",quality: "Muito bom", latencyMs: Math.round(baseMs * 1.0), cost: +(baseCost * 1.0).toFixed(3) },
+      high:   { label: "Profundo",  quality: "Excelente", latencyMs: Math.round(baseMs * 1.6), cost: +(baseCost * 1.6).toFixed(3) },
+    };
+    return map[reasoningEffort];
+  }, [reasoningEffort, formData]);
 
   const handleFieldChange = (
     field: keyof FormData
@@ -91,8 +156,104 @@ export default function GeneratePage() {
       factos: formData.factos.trim(),
       contextoAdicional: formData.contextoAdicional.trim() || undefined,
       fontes: normalizeSources(formData.fontes),
+      reasoningEffort,
     };
   };
+
+  const handleTraceEvent = (event: TraceEvent) => {
+    setTraceEvents(prev => [...prev, event]);
+
+    // Update status and progress based on event type
+    const statusMap: Record<TraceEvent['type'], { message: string; progress: number }> = {
+      'workflow_start': { message: '🚀 Iniciando fluxo de trabalho...', progress: 10 },
+      'guardrails_check': { message: '🛡️ Verificando segurança da entrada...', progress: 20 },
+      'guardrails_passed': { message: '✅ Verificações de segurança aprovadas', progress: 30 },
+      'guardrails_failed': { message: '⛔ Entrada bloqueada por medidas de segurança', progress: 0 },
+      'agent_thinking': { message: '🤔 Analisando seu pedido...', progress: 40 },
+      'tool_call_start': { message: `🔧 Consultando: ${event.data?.toolName || 'ferramenta'}`, progress: 50 },
+      'tool_call_end': { message: '✅ Consulta concluída', progress: 60 },
+      'generation_start': { message: '✍️ Gerando documento...', progress: 70 },
+      'generation_chunk': { message: '✍️ Escrevendo...', progress: 80 },
+      'generation_complete': { message: '✅ Documento gerado', progress: 90 },
+      'workflow_complete': { message: '🎉 Processo concluído!', progress: 100 },
+      'error': { message: `❌ Erro: ${event.data?.error || 'desconhecido'}`, progress: 0 }
+    };
+
+    const status = statusMap[event.type];
+    if (status) {
+      setCurrentStatus(status.message);
+      setProgress(status.progress);
+    }
+  };
+
+  // Connect to background stream for a given job
+  const connectToStream = (jobId: string) => {
+    if (eventSource) {
+      try { eventSource.close(); } catch {}
+    }
+    const es = new EventSource(`/api/agents/legal/stream?id=${encodeURIComponent(jobId)}`);
+    setEventSource(es);
+
+    let accumulatedContent = "";
+
+    es.addEventListener("piece", (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data) as { content?: string };
+        if (data.content) {
+          accumulatedContent += data.content;
+          setStreamingContent(accumulatedContent);
+        }
+      } catch {}
+    });
+
+    es.addEventListener("trace", (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data) as { payload?: TraceEvent };
+        if (data.payload) {
+          handleTraceEvent(data.payload);
+        }
+      } catch {}
+    });
+
+    es.addEventListener("done", (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data) as { output?: string };
+        const finalText = data.output || accumulatedContent;
+        setAgentResult({ analysis: "", piece: finalText || "", rawOutput: finalText || "" });
+      } catch {}
+      setIsGenerating(false);
+      setCurrentJobId(null);
+      try { localStorage.removeItem("juizai_current_job"); } catch {}
+      es.close();
+      setEventSource(null);
+    });
+
+    es.addEventListener("error", (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data) as { message?: string };
+        setErrorMessage(data.message || "Erro durante o streaming");
+      } catch {}
+      setIsGenerating(false);
+    });
+  };
+
+  // Reconnect on mount if a job is running
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("juizai_current_job");
+      if (saved) {
+        setIsGenerating(true);
+        setCurrentJobId(saved);
+        fetch(`/api/agents/legal/status?id=${encodeURIComponent(saved)}`)
+          .then(r => r.json())
+          .then((s) => {
+            if (s?.output) setStreamingContent(s.output as string);
+          })
+          .catch(() => {});
+        connectToStream(saved);
+      }
+    } catch {}
+  }, []);
 
   const handleGenerate = async () => {
     if (!formData.tipo.trim()) {
@@ -110,109 +271,30 @@ export default function GeneratePage() {
       setErrorMessage(null);
       setAgentResult(null);
       setStreamingContent("");
+      setTraceEvents([]);
+      setCurrentStatus("Iniciando...");
+      setProgress(0);
+      const payload = { ...buildPayload() };
+      console.log("🚀 Iniciando job em background...", payload);
 
-      const payload = { ...buildPayload(), stream: true };
-      console.log("🚀 Iniciando geração com streaming...", payload);
-
-      const response = await fetch("/api/agents/legal", {
+      const response = await fetch("/api/agents/legal/start", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-
-      console.log("📡 Resposta recebida:", response.status, response.headers.get("content-type"));
-
-      const contentType = response.headers.get("content-type");
-      
-      if (contentType?.includes("text/event-stream")) {
-        console.log("📺 Stream detectado, processando SSE...");
-        
-        let accumulatedContent = "";
-        let buffer = "";
-        const reader = response.body?.getReader();
-        const decoder = new TextDecoder();
-
-        if (!reader) {
-          throw new Error("Não foi possível obter o reader do stream");
-        }
-
-        while (true) {
-          const { done, value } = await reader.read();
-          
-          if (done) {
-            console.log("✅ Stream concluído");
-            break;
-          }
-
-          buffer += decoder.decode(value, { stream: true });
-          console.log("📦 Buffer acumulado:", buffer.length, "bytes");
-          
-          // Process complete SSE messages (separated by \n\n)
-          const messages = buffer.split("\n\n");
-          // Keep incomplete message in buffer
-          buffer = messages.pop() || "";
-          
-          for (const message of messages) {
-            console.log("📨 Mensagem completa:", message.substring(0, 100));
-            
-            let currentEvent = "";
-            let currentData = "";
-            
-            for (const line of message.split("\n")) {
-              if (line.startsWith("event: ")) {
-                currentEvent = line.replace("event: ", "").trim();
-                console.log("🎯 Evento:", currentEvent);
-              } else if (line.startsWith("data: ")) {
-                currentData = line.replace("data: ", "").trim();
-              }
-            }
-            
-            if (currentData) {
-              try {
-                const data: StreamChunk = JSON.parse(currentData);
-                console.log("💾 Dados:", data.type, data.content?.substring(0, 50) || "");
-                
-                if (data.type === "piece" && data.content) {
-                  accumulatedContent += data.content;
-                  console.log("➕ Acumulado:", accumulatedContent.length, "chars");
-                  setStreamingContent(accumulatedContent);
-                } else if (data.type === "done") {
-                  console.log("🏁 Finalização recebida");
-                  setAgentResult({
-                    analysis: "",
-                    piece: data.piece || accumulatedContent,
-                    rawOutput: data.rawOutput || "",
-                  });
-                } else if (data.type === "error") {
-                  console.error("❌ Erro no stream:", data.message);
-                  setErrorMessage(data.message || "Erro durante o streaming");
-                }
-              } catch (e) {
-                console.error("❌ Erro ao parsear JSON:", e, "Data:", currentData.substring(0, 100));
-              }
-            }
-          }
-        }
-      } else {
-        console.log("📄 Resposta JSON normal");
-        const data = await response.json();
-        const output = data?.result;
-
-        if (!output) {
-          throw new Error("Resposta do agente vazia");
-        }
-
-        setAgentResult(output as AgentResult);
-      }
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || "Falha ao iniciar job");
+      const jobId = data.jobId as string;
+      setCurrentJobId(jobId);
+      try { localStorage.setItem("juizai_current_job", jobId); } catch {}
+      connectToStream(jobId);
     } catch (error) {
       console.error("❌ Erro na geração:", error);
       setErrorMessage(
         error instanceof Error ? error.message : "Ocorreu um erro inesperado"
       );
     } finally {
-      setIsGenerating(false);
+      // keep generating flag true until done/error
     }
   };
 
@@ -377,6 +459,50 @@ export default function GeneratePage() {
               </TabsContent>
             </Tabs>
 
+            {/* Reasoning effort selector and impact */}
+            <div className="mt-2 rounded-lg border p-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Brain className="h-4 w-4" />
+                  <span className="text-sm font-medium">Nível de raciocínio</span>
+                </div>
+                <div className="flex gap-1">
+                  {(["low","medium","high"] as const).map((opt) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={() => setReasoningEffort(opt)}
+                      className={
+                        "px-2 py-1 text-xs rounded-md border transition " +
+                        (reasoningEffort === opt
+                          ? "bg-primary text-primary-foreground border-primary"
+                          : "bg-background hover:bg-muted border-muted")
+                      }
+                    >
+                      {opt === "low" ? "Rápido" : opt === "medium" ? "Equilíbrio" : "Profundo"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
+                <div className="rounded-md bg-muted/40 p-2">
+                  <div className="text-muted-foreground">Qualidade</div>
+                  <div className="font-medium">{effortMeta.quality}</div>
+                </div>
+                <div className="rounded-md bg-muted/40 p-2">
+                  <div className="text-muted-foreground">Tempo</div>
+                  <div className="font-medium">~{Math.round(effortMeta.latencyMs/1000)}s</div>
+                </div>
+                <div className="rounded-md bg-muted/40 p-2">
+                  <div className="text-muted-foreground">Custo estimado</div>
+                  <div className="font-medium">€{effortMeta.cost.toFixed(3)}</div>
+                </div>
+              </div>
+              <p className="mt-2 text-[11px] text-muted-foreground">
+                Benefício: maior {reasoningEffort === "high" ? "profundidade e consistência" : reasoningEffort === "medium" ? "equilíbrio qualidade/tempo" : "velocidade"}. Pior caso: pode {reasoningEffort === "high" ? "demorar mais" : reasoningEffort === "medium" ? "ser moderado" : "perder nuances"}.
+              </p>
+            </div>
+
             {errorMessage && (
               <div className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
                 {errorMessage}
@@ -409,7 +535,7 @@ export default function GeneratePage() {
                 type="button"
                 onClick={handleReset}
               >
-                <Save className="h-4 w-4" />
+                <Trash2 className="h-4 w-4" />
                 Limpar
               </Button>
               <Button
@@ -445,15 +571,49 @@ export default function GeneratePage() {
           <CardContent className="flex-1 space-y-4">
             <div className="flex min-h-[400px] rounded-lg border bg-muted/50 p-6">
               {isGenerating ? (
-                <div className="flex flex-1 flex-col">
-                  <div className="flex flex-col items-center justify-center flex-1">
-                    <Loader2 className="mb-4 h-12 w-12 animate-spin text-primary" />
-                    <p className="text-sm text-muted-foreground">
-                      A IA está a gerar o seu documento...
-                    </p>
+                <div className="flex flex-1 flex-col gap-4">
+                  {/* Progress Bar and Status */}
+                  <div className="space-y-3 pb-4 border-b">
+                    <div className="flex items-center justify-between">
+                      <p className="text-sm font-medium">{currentStatus}</p>
+                      <span className="text-xs text-muted-foreground">{progress}%</span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-secondary relative">
+                      <div 
+                        className="absolute inset-y-0 left-0 bg-primary transition-all duration-500 ease-out"
+                        style={{width: `${progress}%`}}
+                      />
+                    </div>
                   </div>
+
+                  {/* Trace Events Timeline */}
+                  {traceEvents.length > 0 && (
+                    <div className="space-y-2 max-h-32 overflow-y-auto">
+                      {traceEvents.slice(-5).map((event, idx) => (
+                        <div 
+                          key={idx} 
+                          className="flex items-start gap-2 text-xs text-muted-foreground"
+                        >
+                          {event.type === 'workflow_start' && <Sparkles className="h-3 w-3 mt-0.5 shrink-0" />}
+                          {event.type === 'guardrails_check' && <Shield className="h-3 w-3 mt-0.5 shrink-0" />}
+                          {event.type === 'guardrails_passed' && <CheckCircle2 className="h-3 w-3 mt-0.5 shrink-0 text-green-500" />}
+                          {event.type === 'guardrails_failed' && <XCircle className="h-3 w-3 mt-0.5 shrink-0 text-red-500" />}
+                          {event.type === 'agent_thinking' && <Brain className="h-3 w-3 mt-0.5 shrink-0" />}
+                          {event.type === 'tool_call_start' && <Zap className="h-3 w-3 mt-0.5 shrink-0 text-blue-500" />}
+                          {event.type === 'tool_call_end' && <CheckCircle2 className="h-3 w-3 mt-0.5 shrink-0" />}
+                          {event.type === 'generation_start' && <FileText className="h-3 w-3 mt-0.5 shrink-0" />}
+                          {(event.type === 'generation_chunk' || event.type === 'generation_complete') && <FileText className="h-3 w-3 mt-0.5 shrink-0" />}
+                          {event.type === 'workflow_complete' && <CheckCircle2 className="h-3 w-3 mt-0.5 shrink-0 text-green-500" />}
+                          {event.type === 'error' && <XCircle className="h-3 w-3 mt-0.5 shrink-0 text-red-500" />}
+                          <span>{event.data?.message || event.type}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Streaming Content */}
                   {streamingContent && (
-                    <div className="flex-1 overflow-auto space-y-6 text-sm leading-relaxed border-t pt-4 mt-4">
+                    <div className="flex-1 overflow-auto space-y-4 text-sm leading-relaxed border-t pt-4">
                       <h3 className="text-base font-semibold uppercase tracking-wide text-primary">
                         A gerar...
                       </h3>
@@ -461,6 +621,15 @@ export default function GeneratePage() {
                         {streamingContent}
                         <span className="animate-pulse">▊</span>
                       </div>
+                    </div>
+                  )}
+                  
+                  {!streamingContent && (
+                    <div className="flex flex-col items-center justify-center flex-1">
+                      <Loader2 className="mb-4 h-12 w-12 animate-spin text-primary" />
+                      <p className="text-sm text-muted-foreground">
+                        A IA está a processar o seu pedido...
+                      </p>
                     </div>
                   )}
                 </div>

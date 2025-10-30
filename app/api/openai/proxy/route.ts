@@ -17,9 +17,17 @@ export async function POST(request: NextRequest) {
 
     // Get the request body from the client
     const body = await request.json();
+    try {
+      console.debug("[openai/proxy] Forwarding body summary", {
+        hasInput: typeof body?.input === "string",
+        hasMessages: Array.isArray(body?.messages),
+        model: body?.model,
+        stream: body?.stream,
+      });
+    } catch {}
 
-    // Forward the request to OpenAI
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    // Forward the request to OpenAI (Responses API)
+    const response = await fetch("https://api.openai.com/v1/responses", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -30,6 +38,9 @@ export async function POST(request: NextRequest) {
 
     // Get the response from OpenAI
     const data = await response.json();
+    try {
+      console.debug("[openai/proxy] Upstream status", response.status);
+    } catch {}
 
     // Return the response to the client
     if (!response.ok) {

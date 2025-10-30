@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { MobileNav } from "@/components/nav/mobile-nav"
+import { ClientOnly } from "@/components/client-only"
 import {
   Scale,
   User,
@@ -45,7 +46,9 @@ export function Navbar() {
       <header className="sticky top-0 z-50 w-full border-b bg-background/95 backdrop-blur supports-backdrop-filter:bg-background/60">
         <div className="mx-auto flex h-16 max-w-screen-2xl items-center justify-between px-4">
           <div className="flex items-center gap-3">
+            <ClientOnly>
             <MobileNav />
+            </ClientOnly>
             <div className="hidden md:block">
               <SidebarTrigger aria-label="Alternar sidebar" />
             </div>

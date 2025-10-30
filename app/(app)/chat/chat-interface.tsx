@@ -1,11 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Switch } from "@/components/ui/switch";
@@ -108,8 +107,8 @@ interface ChatInterfaceProps {
 export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
   const [messages, setMessages] = useState(initialMessages);
   const [inputValue, setInputValue] = useState("");
-  const [isTyping, setIsTyping] = useState(false);
   const [sendingMessage, setSendingMessage] = useState(false);
+  const [enhancingPrompt, setEnhancingPrompt] = useState(false);
   const [includeSources, setIncludeSources] = useState(true);
   const [conciseMode, setConciseMode] = useState(false);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
@@ -126,7 +125,7 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, isTyping]);
+  }, [messages]);
 
   useEffect(() => {
     return () => {
@@ -135,6 +134,16 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
       }
     };
   }, []);
+
+  // Auto-resize textarea based on content
+  useEffect(() => {
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+      const scrollHeight = textareaRef.current.scrollHeight;
+      const maxHeight = 120; // max height in pixels (about 4-5 lines)
+      textareaRef.current.style.height = `${Math.min(scrollHeight, maxHeight)}px`;
+    }
+  }, [inputValue]);
 
   const formatTimestamp = (dateString: string) => {
     const date = new Date(dateString);
@@ -156,6 +165,31 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
     });
   };
 
+  const formatMessageText = (text: string): React.ReactNode[] => {
+    // Parse markdown bold (**text**) and convert to JSX
+    const parts: React.ReactNode[] = [];
+    const regex = /\*\*(.+?)\*\*/g;
+    let lastIndex = 0;
+    let match;
+    let keyCounter = 0;
+
+    while ((match = regex.exec(text)) !== null) {
+      // Add text before the match
+      if (match.index > lastIndex) {
+        parts.push(text.slice(lastIndex, match.index));
+      }
+      // Add bold text
+      parts.push(<strong key={`bold-${keyCounter++}`}>{match[1]}</strong>);
+      lastIndex = regex.lastIndex;
+    }
+    // Add remaining text
+    if (lastIndex < text.length) {
+      parts.push(text.slice(lastIndex));
+    }
+
+    return parts.length > 0 ? parts : [text];
+  };
+
   const handleCopy = async (text: string, messageId: string) => {
     if (typeof navigator === "undefined" || !navigator.clipboard) return;
 
@@ -171,24 +205,125 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
     }
   };
 
-  const appendSystemMessage = () => {
-    const detailText = conciseMode
-      ? "Esta é uma resposta simulada em modo conciso. A versão final fornecerá um resumo direto dos pontos essenciais."
-      : "Esta é uma resposta simulada detalhada. A versão final apresentará uma análise passo a passo com enquadramento legal português.";
+  const streamAssistant = async (history: MensagemChat[]) => {
+    // Generate ID before any async operations to avoid race conditions
+    const assistantId = `ai-${Date.now()}`;
 
-    const sourcesText = includeSources
-      ? "\n\nReferências simuladas:\n- Art. 638.º do Código de Processo Civil\n- Acórdão do STJ de 12/01/2024 (proc. 123/24)\n- Guia prático da DGSI sobre recursos"
-      : "\n\nModo livre ativo: as referências serão incluídas quando solicitadas.";
+    try {
+      const response = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: history.map((m) => ({ autor: m.autor, texto: m.texto })),
+          websearch: includeSources,
+        }),
+      });
 
-    const aiMessage: MensagemChat = {
-      id: `ai-${Date.now()}`,
-      autor: "assistente",
-      texto: `${detailText}\n\nQuando a integração com a API estiver ativa, esta área trará interpretações, alertas processuais e próximos passos específicos para a sua pergunta.${sourcesText}`,
-      criadoEm: new Date().toISOString(),
-    };
+      if (!response.ok) {
+        const errorText = await response.text();
+        console.error("Stream API error:", response.status, errorText);
+        throw new Error(`Falha ao iniciar streaming: ${response.status}`);
+      }
+      
+      if (!response.body) {
+        throw new Error("Falha ao iniciar streaming: sem body");
+      }
 
-    setMessages((prev) => [...prev, aiMessage]);
-    setSendingMessage(false);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+
+      // Append an assistant placeholder message (no need for separate typing indicator)
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: assistantId,
+          autor: "assistente",
+          texto: "",
+          criadoEm: new Date().toISOString(),
+          tipo: includeSources ? "websearch" : "analysis",
+          metadata: includeSources ? { sources: [] } : undefined,
+        },
+      ]);
+
+      let buffer = "";
+      let streamEnded = false;
+      const applyDelta = (delta: string) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId ? { ...m, texto: (m.texto || "") + delta } : m
+          )
+        );
+      };
+
+      while (!streamEnded) {
+        const { value, done } = await reader.read();
+        if (done) {
+          streamEnded = true;
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+
+        const chunks = buffer.split("\n\n");
+        buffer = chunks.pop() || "";
+        for (const chunk of chunks) {
+          const lines = chunk.split("\n");
+          let event: string | null = null;
+          let data: string | null = null;
+          for (const line of lines) {
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            if (line.startsWith("data:")) data = line.slice(5).trim();
+          }
+          if (event === "delta" && data) {
+            try {
+              const payload = JSON.parse(data) as { content?: string };
+              console.debug("[Frontend] Delta received:", payload.content?.substring(0, 50));
+              if (payload.content) applyDelta(payload.content);
+            } catch (e) {
+              console.error("Failed to parse delta:", e, data);
+            }
+          }
+          if (event === "done") {
+            streamEnded = true;
+            setSendingMessage(false);
+            break;
+          }
+          if (event === "error" && data) {
+            try {
+              const payload = JSON.parse(data) as { message?: string };
+              const errorMsg = payload.message || "Erro no servidor";
+              console.error("Server error event:", errorMsg);
+              streamEnded = true;
+              throw new Error(errorMsg);
+            } catch (e) {
+              if (e instanceof Error) {
+                streamEnded = true;
+                throw e;
+              }
+            }
+          }
+        }
+      }
+
+      setSendingMessage(false);
+    } catch (error) {
+      console.error("Stream error:", error);
+      setSendingMessage(false);
+      
+      // Update the assistant message with error
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId && !m.texto
+            ? {
+                ...m,
+                texto: error instanceof Error 
+                  ? `Erro: ${error.message}` 
+                  : "Não foi possível obter resposta no momento. Por favor, tente novamente.",
+                tipo: "info",
+              }
+            : m
+        )
+      );
+    }
   };
 
   const sendMessage = () => {
@@ -203,22 +338,17 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
       criadoEm: new Date().toISOString(),
     };
 
-    setMessages((prev) => [...prev, userMessage]);
+    const newMessages = [...messages, userMessage];
+    setMessages(newMessages);
     setInputValue("");
 
-    setTimeout(() => {
-      setIsTyping(true);
-    }, 250);
+    // Reset textarea height after sending
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+    }
 
-    setTimeout(() => {
-      setIsTyping(false);
-      appendSystemMessage();
-    }, 1500);
-  };
-
-  const handleSubmit = (event: React.FormEvent) => {
-    event.preventDefault();
-    sendMessage();
+    // Stream assistant response from server
+    streamAssistant(newMessages);
   };
 
   const handleSelectPrompt = (value: string) => {
@@ -226,9 +356,50 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
     textareaRef.current?.focus();
   };
 
+  const enhancePrompt = async () => {
+    const currentPrompt = inputValue.trim();
+    
+    if (!currentPrompt) {
+      // If empty, use a default prompt
+      handleSelectPrompt("Peço sugestões de argumentos e provas a incluir nesta peça processual.");
+      return;
+    }
+
+    setEnhancingPrompt(true);
+    
+    try {
+      const response = await fetch("/api/chat/enhance-prompt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: currentPrompt }),
+      });
+
+      if (!response.ok) {
+        throw new Error("Failed to enhance prompt");
+      }
+
+      const data = (await response.json()) as { enhancedPrompt?: string };
+      if (data.enhancedPrompt && typeof data.enhancedPrompt === 'string') {
+        setInputValue(data.enhancedPrompt);
+        textareaRef.current?.focus();
+        // Scroll to end of textarea
+        setTimeout(() => {
+          if (textareaRef.current) {
+            textareaRef.current.scrollTop = textareaRef.current.scrollHeight;
+          }
+        }, 0);
+      }
+    } catch (error) {
+      console.error("Error enhancing prompt:", error);
+      // On error, keep the original prompt
+    } finally {
+      setEnhancingPrompt(false);
+    }
+  };
+
   return (
     <TooltipProvider>
-      <Card className="flex h-[calc(100vh-12rem)] flex-col overflow-hidden">
+      <Card className="flex h-[calc(100vh-10rem)] min-h-[600px] flex-col overflow-hidden">
         <CardHeader className="shrink-0 space-y-3 border-b bg-muted/30 pb-3">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div className="space-y-1">
@@ -382,10 +553,10 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
           </div>
         </CardContent>
 
-        <ScrollArea className="flex-1 px-4 py-4">
-            <div className="space-y-5">
-              {messages.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center gap-4 text-center">
+        <div className="flex-1 overflow-y-auto px-4 py-4">
+          <div className="space-y-5">
+            {messages.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center gap-4 text-center">
                   <div className="relative">
                     <Bot className="h-16 w-16 text-muted-foreground/50" />
                     <Sparkles className="absolute -bottom-2 -right-2 h-5 w-5 text-primary animate-pulse" />
@@ -444,7 +615,26 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
                               : "bg-primary text-primary-foreground"
                           }`}
                         >
-                          <p className="whitespace-pre-wrap wrap-break-word">{message.texto}</p>
+                          {isAssistant && !message.texto && sendingMessage ? (
+                            <div className="flex items-center gap-2 py-1 text-muted-foreground">
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <span className="text-sm">A processar...</span>
+                            </div>
+                          ) : (
+                            <p className="whitespace-pre-wrap wrap-break-word">{formatMessageText(message.texto)}</p>
+                          )}
+                          {isAssistant && message.tipo === "websearch" && message.metadata?.sources && message.metadata.sources.length > 0 && (
+                            <div className="mt-2 space-y-1">
+                              {message.metadata.sources.slice(0, 3).map((s, idx) => (
+                                <div key={idx} className="rounded-md bg-background/70 p-2 text-xs">
+                                  <p className="font-medium line-clamp-1">{s.title || s.url}</p>
+                                  {s.snippet && (
+                                    <p className="text-muted-foreground line-clamp-2">{s.snippet}</p>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
 
                         <div
@@ -453,6 +643,11 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
                           }`}
                         >
                           <span>{formatTimestamp(message.criadoEm)}</span>
+                          {isAssistant && message.tipo && (
+                            <Badge variant="outline" className="rounded-full px-2 py-0.5 text-[10px] uppercase tracking-wide">
+                              {message.tipo === "analysis" ? "Análise" : message.tipo === "websearch" ? "Web" : "Info"}
+                            </Badge>
+                          )}
                           {isAssistant ? (
                             <div className="flex items-center gap-1 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100">
                               <Tooltip>
@@ -490,36 +685,20 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
                 })
               )}
 
-              {isTyping && (
-                <div className="flex gap-3">
-                  <Avatar className="h-9 w-9 shrink-0 bg-primary/10 ring-2 ring-background">
-                    <AvatarFallback>
-                      <Bot className="h-4 w-4 text-primary" />
-                    </AvatarFallback>
-                  </Avatar>
-                  <div className="flex items-center rounded-2xl rounded-tl-md bg-muted px-4 py-3 shadow-sm">
-                    <div className="flex items-center gap-1">
-                      <span className="h-2 w-2 animate-bounce rounded-full bg-muted-foreground/60" />
-                      <span className="h-2 w-2 animate-bounce rounded-full bg-muted-foreground/60 [animation-delay:120ms]" />
-                      <span className="h-2 w-2 animate-bounce rounded-full bg-muted-foreground/60 [animation-delay:240ms]" />
-                    </div>
-                  </div>
-                </div>
-              )}
 
             <div ref={endRef} />
           </div>
-        </ScrollArea>
+        </div>
 
         <CardContent className="shrink-0 border-t bg-card px-4 py-3">
-          <form className="space-y-2" onSubmit={handleSubmit}>
+          <form className="space-y-2">
             <div className="flex gap-2">
               <Textarea
                 ref={textareaRef}
                 value={inputValue}
                 onChange={(event) => setInputValue(event.target.value)}
                 placeholder="Descreva a situação jurídica, factos relevantes, datas e o objetivo pretendido..."
-                className="min-h-[80px] flex-1 resize-none text-sm"
+                className="min-h-[40px] max-h-[120px] flex-1 resize-none overflow-y-auto text-sm"
                 disabled={sendingMessage}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !event.shiftKey) {
@@ -530,10 +709,11 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
               />
               <div className="flex shrink-0 flex-col gap-2">
                 <Button
-                  type="submit"
+                  type="button"
                   size="sm"
                   className="h-10 gap-2"
-                  disabled={!inputValue.trim() || sendingMessage || isTyping}
+                  disabled={!inputValue.trim() || sendingMessage}
+                  onClick={sendMessage}
                 >
                   {sendingMessage ? (
                     <>
@@ -552,11 +732,20 @@ export function ChatInterface({ initialMessages }: ChatInterfaceProps) {
                   variant="outline"
                   size="sm"
                   className="h-10 gap-2"
-                  disabled={sendingMessage}
-                  onClick={() => handleSelectPrompt("Peço sugestões de argumentos e provas a incluir nesta peça processual.")}
+                  disabled={sendingMessage || enhancingPrompt}
+                  onClick={enhancePrompt}
                 >
-                  <Lightbulb className="h-4 w-4" />
-                  <span className="hidden sm:inline">Sugerir</span>
+                  {enhancingPrompt ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span className="hidden sm:inline">A melhorar...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lightbulb className="h-4 w-4" />
+                      <span className="hidden sm:inline">Melhorar</span>
+                    </>
+                  )}
                 </Button>
               </div>
             </div>

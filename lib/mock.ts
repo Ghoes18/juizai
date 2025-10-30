@@ -10,7 +10,13 @@ export const documentosMock: Documento[] = [
 ];
 
 export const chatMock: MensagemChat[] = [
-  { id: "m1", autor: "assistente", texto: "Olá! Como posso ajudar?", criadoEm: new Date().toISOString() },
+  {
+    id: "m1",
+    autor: "assistente",
+    texto: "Olá! Como posso ajudar?",
+    criadoEm: new Date().toISOString(),
+    tipo: "info",
+  },
 ];
 
 export const resultadosMock: ResultadoJurisprudencia[] = [

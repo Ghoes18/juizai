@@ -11,6 +11,18 @@ export type MensagemChat = {
   autor: "utilizador" | "assistente";
   texto: string;
   criadoEm: string; // ISO date
+  /** Tipo de mensagem para UI (balões/badges) */
+  tipo?: "analysis" | "websearch" | "info";
+  /** Metadados opcionais (ex.: fontes de websearch) */
+  metadata?: {
+    sources?: Array<{
+      title?: string;
+      url?: string;
+      snippet?: string;
+    }>;
+    /** Qualquer outro metadado específico do motor */
+    [key: string]: unknown;
+  };
 };
 
 export type ResultadoJurisprudencia = {
